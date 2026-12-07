@@ -133,6 +133,11 @@ export interface RenderModel {
    * staleness banner's input. The build refuses an index older than the CLI's
    * 7-day window; the banner warns before that. */
   indexAgeMs: number;
+  /** sha256 (lowercase hex) of the exact index bytes the verifier accepted.
+   * Set by scripts/build-site.ts from the verifier's --out bytes; the footer
+   * prints it and the post-deploy smoke compares it against a fresh verify of
+   * the live index. Absent outside a full build (unit tests). */
+  indexSha256?: string;
   connectors: RenderedConnector[];
   processors: RenderedProcessor[];
   searchManifest: SearchManifestEntry[];

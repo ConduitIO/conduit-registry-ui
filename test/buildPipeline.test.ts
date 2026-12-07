@@ -212,6 +212,16 @@ describe('verifyViaCli — fail-closed contract', () => {
         outPath: tmpOut,
         cwd: CWD,
       },
+      // A local file path is a trust bypass too, and no other host is
+      // allowlisted: the deploy builds from the CLI's compiled-in default
+      // (registry.conduitdata.io/index.json), never from a second index host.
+      { indexURL: '/tmp/index.json', statePath: tmpState, outPath: tmpOut, cwd: CWD },
+      {
+        indexURL: 'https://index.conduitdata.io/index.json',
+        statePath: tmpState,
+        outPath: tmpOut,
+        cwd: CWD,
+      },
     ];
     for (const opts of cases) {
       let caught: BuildError | undefined;

@@ -155,6 +155,26 @@ describe('catalogue pages — real astro build from fixture render models (WS4 S
     expect(countInDist('Download stats')).toBe(0);
   });
 
+  it('serves no copy of the signed index: no index.json anywhere in dist/, footer links the one index URL', () => {
+    // The only index URL is https://registry.conduitdata.io/index.json, served
+    // by conduit-connector-registry (design doc 20261203-registry-web-ui-
+    // deployment.md, "Trust model" 1). A page route or a public/ file that
+    // emitted index.json would put a second, UI-build-gated copy online.
+    const found: string[] = [];
+    const walk = (dir: string) => {
+      for (const name of readdirSync(dir)) {
+        const p = path.join(dir, name);
+        if (statSync(p).isDirectory()) walk(p);
+        else if (name === 'index.json') found.push(path.relative(DIST_DIR, p));
+      }
+    };
+    walk(DIST_DIR);
+    expect(found).toEqual([]);
+    const home = readDist('index.html');
+    expect(home).toContain('href="https://registry.conduitdata.io/index.json"');
+    expect(home).not.toContain('href="/index.json"');
+  });
+
   it('4.6: an empty connectors catalogue renders the distinct empty copy, never a failure string, build exit 0', () => {
     writeModel(
       buildRenderModel(loadEmptyConnectorsPayload(), {

@@ -1,0 +1,252 @@
+name: Deploy
+
+# Deploys this static catalogue to GitHub Pages at https://connectors.conduitdata.io,
+# as specified by docs/design-documents/20261203-registry-web-ui-deployment.md in
+# ConduitIO/conduit (PR 2 of that doc).
+#
+# Topology (the doc's "two sites, one trust chain"):
+#   - https://registry.conduitdata.io/index.json is the ONLY index URL. It is
+#     compiled into every released conduit binary and is served by
+#     ConduitIO/conduit-connector-registry. This workflow never changes it.
+#   - This site reads and verifies that index at build time with the conduit
+#     verifier (cmd/registry-verify --require-root, the CLI's compiled-in URL
+#     and anchors; REGISTRY_INDEX_URL is refused in Actions) and serves NO
+#     copy of it: scripts/build-site.ts fails the build if dist/index.json
+#     exists, and the smoke job fails if /index.json is served.
+#   - No credential for the index repo and no trigger from it. A yank reaches
+#     clients from the index site at once; this catalogue catches up on its
+#     next scheduled run (within 6 hours). A failure here can freeze the
+#     catalogue, never the index.
+#
+# Every gate (format, lint, typecheck, tests, verify + build, a11y) runs
+# before the Pages artifact exists, so any failure leaves the deployed site as
+# it was. A stale (>7 days), rolled-back or badly signed index fails the build
+# the same way: the catalogue freezes instead of showing something the CLI
+# would refuse.
+#
+# Triggers:
+#   - schedule, every 6 hours at :17;
+#   - workflow_dispatch, optionally with `ref` to redeploy an older commit
+#     (rollback). The rollback floor (verify/state.json) is always taken from
+#     main, so redeploying an old commit cannot lower it.
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Commit, tag or branch to build and deploy (rollback). Empty = main.'
+        required: false
+        default: ''
+
+# Read-only by default. Only `deploy` can write to Pages (pages: write +
+# id-token: write for the OIDC deployment token); only `ratchet-state` can push
+# (contents: write, declared on that job).
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-deploy
+  cancel-in-progress: false
+
+env:
+  SITE_URL: https://connectors.conduitdata.io
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      index_sha256: ${{ steps.digest.outputs.index_sha256 }}
+    env:
+      # Prebuilt verifier binary shared by the unit tests and the build step.
+      REGISTRY_VERIFY_BIN: .generated/registry-verify
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      # Rollback floor from main, whatever ref is being built: an older
+      # commit's state file may be lower, and the build must still refuse an
+      # index older than the newest one this site has verified.
+      - name: Use main's verify/state.json (rollback floor)
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin main
+          git show FETCH_HEAD:verify/state.json > verify/state.json
+          cat verify/state.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Build the verifier CLI (cmd/registry-verify)
+        run: mkdir -p .generated && go build -o .generated/registry-verify ./cmd/registry-verify
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Format check
+        run: npm run format:check
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck (astro check)
+        run: npm run typecheck
+
+      - name: Unit tests (Vitest)
+        run: npm test
+
+      # Verify the live index (CLI default URL) -> derive -> astro build ->
+      # assert no dist/index.json. Fails closed on any verifier error.
+      - name: Build site
+        run: npm run build
+
+      - name: Record the verified index digest
+        id: digest
+        run: |
+          set -euo pipefail
+          sha=$(node -p "require('./.generated/render-model.json').indexSha256")
+          [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::render model has no index sha256" >&2; exit 1; }
+          echo "index_sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "verified index sha256: $sha"
+
+      - name: Install Playwright's Chromium (for the a11y scan only)
+        run: npx playwright install --with-deps chromium
+
+      - name: Accessibility scan (axe-core via Playwright/Chromium)
+        run: npm run axe
+
+      # Kept 14 days (the action's default is 1) so a rollback can re-run the
+      # deploy job of an earlier run instead of rebuilding.
+      - name: Upload the built site as the Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+          retention-days: 14
+
+  deploy:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  # Checks the DEPLOYED site; it does not rebuild. EXPECTED is the digest the
+  # build job verified; LIVE comes from a fresh verifier run against the live
+  # index here. See scripts/post-deploy-smoke.ts for the checks.
+  smoke:
+    needs: [build-and-test, deploy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Fresh verify of the live index
+        id: live
+        run: |
+          set -euo pipefail
+          mkdir -p .generated
+          go build -o .generated/registry-verify ./cmd/registry-verify
+          # A scratch copy of the floor: this job must not ratchet anything.
+          cp verify/state.json /tmp/smoke-state.json
+          ./.generated/registry-verify --require-root \
+            --state /tmp/smoke-state.json --out /tmp/live-index.json
+          echo "index_sha256=$(sha256sum /tmp/live-index.json | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Post-deploy smoke
+        env:
+          EXPECTED_INDEX_SHA256: ${{ needs.build-and-test.outputs.index_sha256 }}
+          LIVE_INDEX_SHA256: ${{ steps.live.outputs.index_sha256 }}
+          SMOKE_NONCE: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: npm run smoke:deployed
+
+  # Ratchets the committed rollback floor (verify/state.json) after a
+  # successful verify, so the floor survives ephemeral runners. Depends on
+  # build-and-test, not deploy: the floor means "last VERIFIED index". Skipped
+  # for a rollback run (`ref` set): that run verified the same live index, and
+  # the floor only ever comes from main.
+  ratchet-state:
+    if: github.ref == 'refs/heads/main' && inputs.ref == ''
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Verify the live index and ratchet the state floor
+        run: |
+          mkdir -p .generated
+          go build -o .generated/registry-verify ./cmd/registry-verify
+          git switch main
+          ./.generated/registry-verify --require-root \
+            --state verify/state.json --out /tmp/verified-index.json
+          if git diff --quiet verify/state.json; then
+            echo "state unchanged — nothing to commit"
+            exit 0
+          fi
+          echo "state changed — committing the ratcheted high-water mark"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add verify/state.json
+          git commit -m "chore(verify): ratchet the high-water state to the last verified index
+
+          Committed by the deploy workflow after a successful build so the
+          rollback floor stays armed across ephemeral runners. A GITHUB_TOKEN
+          push triggers no workflows; the next scheduled run finds the state
+          already at the floor."
+          for attempt in 1 2 3; do
+            if git push origin main; then
+              exit 0
+            fi
+            echo "push attempt $attempt failed — remote advanced; integrating and recomputing"
+            if ! git pull --rebase origin main; then
+              git rebase --abort
+            fi
+            ./.generated/registry-verify --require-root \
+              --state verify/state.json --out /tmp/verified-index.json
+            if ! git diff --quiet verify/state.json; then
+              git add verify/state.json
+              git commit --amend --no-edit -q
+            fi
+          done
+          echo "could not push the ratcheted state after 3 attempts — the rollback floor did not advance" >&2
+          exit 1

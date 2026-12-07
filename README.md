@@ -20,10 +20,9 @@ shipped `conduit` binary). This repo owns the web UI that reads it. See WS4's pl
 together meant an a11y or lint failure in the UI could block a security yank from reaching
 users.
 
-**This slice (S1) is scaffold-and-relocate only.** It does not change what
-`registry.conduitdata.io/index.json` serves, does not deploy this site anywhere, and does not
-touch the verified badge's logic. Those land in later slices — see "Trust model" below and
-"What's not here yet".
+This site never changes what `registry.conduitdata.io/index.json` serves and serves no copy of
+the index itself. It is deployed on its own hostname, `connectors.conduitdata.io` (see "Deploy"
+below and `docs/design-documents/20261203-registry-web-ui-deployment.md` in `ConduitIO/conduit`).
 
 ## Stack
 
@@ -90,10 +89,25 @@ One thing the site still does not do, and will not: it never downloads or checks
 **binaries** (only the small signature/provenance bundles), so an install-time check by your CLI
 remains the authoritative check of the bytes you actually get.
 
-## What's not here yet
+## Deploy
 
-- A production deploy of this site, or any DNS/hosting change. `registry.conduitdata.io` stays
-  with `conduit-connector-registry` until S6.
+`.github/workflows/deploy.yml` deploys this site to GitHub Pages at
+`https://connectors.conduitdata.io`, every 6 hours and on manual dispatch. It holds no credential
+for the index repo and is not triggered by it: a yank reaches clients from
+`registry.conduitdata.io` at once, and this catalogue catches up on its next run.
+
+- The build verifies the live index from the CLI's compiled-in URL (any `REGISTRY_INDEX_URL` is
+  refused in Actions) and runs every gate (format, lint, typecheck, tests, build, axe) before the
+  Pages artifact exists. Any failure, including a stale or rolled-back index, leaves the deployed
+  site as it was.
+- The build fails if `dist/index.json` exists. The footer prints the sha256 of the verified index
+  bytes and links to `https://registry.conduitdata.io/index.json`.
+- The `smoke` job does not rebuild. It checks the deployed site: `/` and `/verify/` serve, `/index.json`
+  is not served, the footer digest equals the one the build job verified and the one a fresh
+  `registry-verify` run computes from the live index, and no page loads from another origin.
+- Rollback: `gh workflow run deploy.yml --repo ConduitIO/conduit-registry-ui -f ref=<commit>`.
+  The rollback floor (`verify/state.json`) always comes from `main`. Pages artifacts are kept 14
+  days, so re-running an earlier run's `deploy` job also works.
 
 ## Out of scope for v0.20
 
@@ -133,8 +147,8 @@ remains the authoritative check of the bytes you actually get.
 5. Fetch Scarf download stats, best-effort (never fails the build; no real data source is
    provisioned today, so this degrades to "unavailable" and the stats section is not rendered).
 6. `astro build`.
-7. Copy the verified index bytes byte-for-byte into `dist/` and verify the copy — never a
-   re-serialization, since the detached signature is computed over exact bytes.
+7. Record the sha256 of the verified bytes in the render model (the footer prints it) and fail
+   if `dist/index.json` exists: this site never serves a copy of the index.
 
 A failure at steps 1-5 exits non-zero **before** `astro build` ever runs — and `dist/` is
 removed at pipeline start, so a failed build provably leaves no `dist/` at all. The deployed
@@ -175,16 +189,16 @@ self-terminating (the rebuild it triggers finds the state unchanged and pushes n
 
 ## Scripts
 
-| Command                                 | Purpose                                                                                                                                        |
-| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `npm run dev`                           | Astro dev server                                                                                                                               |
-| `npm run build`                         | The full pipeline above                                                                                                                        |
-| `npm run typecheck`                     | `astro check` (TypeScript, strict)                                                                                                             |
-| `npm run lint` / `npm run format:check` | ESLint (jsx-a11y on) / Prettier                                                                                                                |
-| `npm test`                              | Vitest unit + component + build-pipeline-integration tests                                                                                     |
-| `npm run axe`                           | Automated a11y scan (axe-core via real headless Chromium) against the built `dist/`                                                            |
-| `npm run smoke:deployed`                | Post-deploy check: byte-compares the live `/index.json`, checks the list page (not run in this repo's CI yet — no deploy target here until S6) |
-| `npm run check:tokens`                  | Diffs `tokens.css` against `conduit-ui`'s copy                                                                                                 |
+| Command                                 | Purpose                                                                                                                                         |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `npm run dev`                           | Astro dev server                                                                                                                                |
+| `npm run build`                         | The full pipeline above                                                                                                                         |
+| `npm run typecheck`                     | `astro check` (TypeScript, strict)                                                                                                              |
+| `npm run lint` / `npm run format:check` | ESLint (jsx-a11y on) / Prettier                                                                                                                 |
+| `npm test`                              | Vitest unit + component + build-pipeline-integration tests                                                                                      |
+| `npm run axe`                           | Automated a11y scan (axe-core via real headless Chromium) against the built `dist/`                                                             |
+| `npm run smoke:deployed`                | Post-deploy check of the deployed site (run by `deploy.yml`): pages serve, no `/index.json`, footer digest matches the build and the live index |
+| `npm run check:tokens`                  | Diffs `tokens.css` against `conduit-ui`'s copy                                                                                                  |
 
 ## Known, flagged gaps (not silently deferred)
 
