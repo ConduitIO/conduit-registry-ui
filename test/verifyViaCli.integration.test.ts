@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,6 +6,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { verifyIndexViaCli } from '../src/lib/verifyViaCli';
 import { BuildError } from '../src/lib/errors';
+
+// These tests spawn real processes (`go build` of the verifier and the fixture generator), which take far longer than
+// Vitest's 5 s default on a shared CI runner: the first Deploy run after #8
+// failed on exactly that (actions run 47733710875). The bound matches the
+// spawnSync timeout below (300 s) plus margin, so a hung child still fails
+// the test instead of hanging the job.
+vi.setConfig({ testTimeout: 330_000, hookTimeout: 330_000 });
 
 /**
  * Integration test: the REAL verifier binary against a REAL locally generated
