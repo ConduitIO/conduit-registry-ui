@@ -1,100 +1,133 @@
 #!/usr/bin/env tsx
 /**
- * Post-deploy smoke check (step6-web-ui.md §3 step 10, §9 edge case: "CDN/Pages
- * serving a stale cached index.json after deploy"). Run by the deploy workflow
- * AFTER the GitHub Pages deploy step completes. Three assertions:
+ * Post-deploy smoke check, run by the deploy workflow's `smoke` job AFTER the
+ * GitHub Pages deploy. It checks the DEPLOYED site against two digests it is
+ * given, and never rebuilds: a rebuild would fetch the index again and test
+ * a fresh build, not what was deployed.
  *
- *   1. The live list page contains an expected connector name string (proves
- *      the deploy actually served fresh content, not a 404/blank page).
- *   2. The deployed /index.json is BYTE-IDENTICAL to the index.json this build
- *      produced (dist/index.json) — catches a broken deploy or a CDN serving a
- *      stale cached copy, which a "does it parse as JSON" check would miss.
- *   3. The canonical index host (INDEX_URL, default
- *      https://index.conduitdata.io/index.json — the registry repo's build-free
- *      publication, WS4 S6) serves BYTE-IDENTICAL bytes to dist/index.json —
- *      catches the canonical host serving a stale index while this deploy is
- *      current, the freshness mismatch the whole S6 split exists to bound.
+ * Checks (docs/design-documents/20261203-registry-web-ui-deployment.md in
+ * ConduitIO/conduit, "Upgrade and rollback", step 3):
+ *
+ *   1. `/` serves the catalogue (200, contains "Connectors").
+ *   2. `/verify/` serves 200.
+ *   3. `/index.json` is NOT served (any 2xx fails). The index has one origin,
+ *      registry.conduitdata.io, served by conduit-connector-registry.
+ *   4. The footer's index sha256 equals EXPECTED_INDEX_SHA256, the digest the
+ *      build job computed: the site serves what this run built.
+ *   5. It also equals LIVE_INDEX_SHA256, the digest of the live index as
+ *      accepted by a fresh `registry-verify --require-root` run in the smoke
+ *      job: the site is not behind the index. A re-sign between the build and
+ *      this check also fails it; that is a safe red, and re-running the
+ *      workflow clears it.
+ *   6. Neither `/` nor `/verify/` loads anything from another origin.
+ *
+ * Pages caches pages for up to 10 minutes (cache-control: max-age=600), so
+ * every fetch carries a per-run query string and checks 1 to 4 are retried
+ * for a few minutes before the job fails.
  *
  * Environment:
- *   SITE_URL  the deployed host (required, e.g. https://registry.conduitdata.io)
- *   INDEX_URL the canonical index host (optional, defaults to
- *             https://index.conduitdata.io/index.json)
+ *   SITE_URL              deployed origin, e.g. https://connectors.conduitdata.io
+ *   EXPECTED_INDEX_SHA256 digest from the build job's render model
+ *   LIVE_INDEX_SHA256     digest of a fresh verifier run against the live index
+ *   SMOKE_NONCE           cache-busting query value (the workflow passes the run id)
  */
-import { readFileSync, existsSync } from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { extractIndexSha256, foreignResourceURLs } from '../src/lib/smokeChecks';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const webRoot = path.resolve(here, '..');
-
-const DEFAULT_INDEX_URL = 'https://index.conduitdata.io/index.json';
-
-// S3 (adversarial review): every fetch below MUST time out. A host that
-// accepts-and-never-responds would otherwise hang the smoke job to GitHub's
-// 360-minute default (with concurrency cancel-in-progress: false, queuing
-// every later deploy). AbortSignal.timeout also fires on a dead connection.
+// Every fetch MUST time out: a host that accepts and never responds would
+// otherwise hang the job (deploys queue behind it, cancel-in-progress: false).
 const FETCH_TIMEOUT_MS = 30_000;
+const ATTEMPTS = 6;
+const RETRY_DELAY_MS = 30_000;
+
+function requireEnv(name: string): string {
+  const v = process.env[name];
+  if (!v) throw new Error(`${name} env var is required`);
+  return v;
+}
+
+const HEX64 = /^[0-9a-f]{64}$/;
+
+async function get(url: URL): Promise<Response> {
+  return fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), redirect: 'follow' });
+}
+
+async function checkOnce(siteUrl: string, nonce: string, expected: string): Promise<string[]> {
+  const bust = (p: string) => {
+    const u = new URL(p, siteUrl);
+    u.searchParams.set('smoke', nonce);
+    return u;
+  };
+
+  const root = await get(bust('/'));
+  if (!root.ok) return [`/ returned HTTP ${root.status}`];
+  const rootHtml = await root.text();
+  const problems: string[] = [];
+  if (!rootHtml.includes('Connectors')) problems.push('/ does not contain "Connectors"');
+
+  const verify = await get(bust('/verify/'));
+  if (!verify.ok) problems.push(`/verify/ returned HTTP ${verify.status}`);
+  const verifyHtml = verify.ok ? await verify.text() : '';
+
+  const index = await get(bust('/index.json'));
+  if (index.ok) {
+    problems.push(`/index.json returned HTTP ${index.status}: this site must not serve the index`);
+  }
+
+  const pageHash = extractIndexSha256(rootHtml);
+  if (!pageHash) problems.push('/ has no index sha256 in its footer');
+  else if (pageHash !== expected) {
+    problems.push(
+      `footer index sha256 ${pageHash} != this run's build ${expected} (stale cache or wrong deploy)`
+    );
+  }
+
+  for (const [p, html] of [
+    ['/', rootHtml],
+    ['/verify/', verifyHtml],
+  ] as const) {
+    const foreign = foreignResourceURLs(html, siteUrl);
+    if (foreign.length) problems.push(`${p} loads from other origins: ${foreign.join(', ')}`);
+  }
+  return problems;
+}
 
 async function main(): Promise<void> {
-  const siteUrl = process.env['SITE_URL'];
-  if (!siteUrl) {
-    throw new Error('SITE_URL env var is required (e.g. https://registry.conduitdata.io)');
+  const siteUrl = requireEnv('SITE_URL');
+  const expected = requireEnv('EXPECTED_INDEX_SHA256');
+  const live = requireEnv('LIVE_INDEX_SHA256');
+  const nonce = process.env['SMOKE_NONCE'] ?? String(Date.now());
+  for (const [n, v] of [
+    ['EXPECTED_INDEX_SHA256', expected],
+    ['LIVE_INDEX_SHA256', live],
+  ] as const) {
+    if (!HEX64.test(v)) throw new Error(`${n} is not a lowercase sha256 hex digest: ${v}`);
   }
-  const indexUrl = process.env['INDEX_URL'] ?? DEFAULT_INDEX_URL;
 
-  const distIndexPath = path.join(webRoot, 'dist', 'index.json');
-  if (!existsSync(distIndexPath)) {
-    throw new Error(`${distIndexPath} not found — run \`npm run build\` before the smoke check`);
+  let problems: string[] = [];
+  for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
+    console.log(`[smoke] attempt ${attempt}/${ATTEMPTS} against ${siteUrl}`);
+    try {
+      problems = await checkOnce(siteUrl, nonce, expected);
+    } catch (err) {
+      problems = [`fetch failed: ${(err as Error).message}`];
+    }
+    if (problems.length === 0) break;
+    for (const p of problems) console.log(`[smoke]   ${p}`);
+    if (attempt < ATTEMPTS) await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
   }
-  const builtIndexBytes = readFileSync(distIndexPath);
+  if (problems.length) throw new Error(problems.join('; '));
+  console.log('[smoke] deployed site: catalogue, /verify/, no /index.json, digest of this build.');
 
-  console.log(`[smoke] fetching ${siteUrl}/`);
-  const listRes = await fetch(new URL('/', siteUrl), {
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
-  if (!listRes.ok) throw new Error(`list page fetch failed: HTTP ${listRes.status}`);
-  const listHtml = await listRes.text();
-  if (!listHtml.includes('Connectors')) {
-    throw new Error('list page did not contain expected marker string "Connectors"');
-  }
-  console.log('[smoke] list page OK');
-
-  console.log(`[smoke] fetching ${siteUrl}/index.json`);
-  const indexRes = await fetch(new URL('/index.json', siteUrl), {
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
-  if (!indexRes.ok) throw new Error(`/index.json fetch failed: HTTP ${indexRes.status}`);
-  const liveIndexBytes = Buffer.from(await indexRes.arrayBuffer());
-
-  if (!liveIndexBytes.equals(builtIndexBytes)) {
+  if (expected !== live) {
     throw new Error(
-      `deployed /index.json (${liveIndexBytes.length} bytes) does NOT byte-match the build's ` +
-        `verified dist/index.json (${builtIndexBytes.length} bytes) — possible stale CDN cache or broken deploy`
+      `the deployed site shows index sha256 ${expected}, but the live index verifies as ${live}: ` +
+        `the index changed after this build (re-run the workflow) or the site is behind`
     );
   }
-  console.log('[smoke] deployed /index.json byte-matches the verified build output.');
-
-  console.log(`[smoke] fetching ${indexUrl} (canonical index host)`);
-  const canonicalRes = await fetch(indexUrl, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-  if (!canonicalRes.ok) {
-    throw new Error(
-      `canonical index fetch failed: HTTP ${canonicalRes.status} — is the index.conduitdata.io ` +
-        `DNS record (CNAME -> conduitio.github.io) and the registry repo's Pages custom domain configured?`
-    );
-  }
-  const canonicalIndexBytes = Buffer.from(await canonicalRes.arrayBuffer());
-
-  if (!canonicalIndexBytes.equals(builtIndexBytes)) {
-    throw new Error(
-      `canonical ${indexUrl} (${canonicalIndexBytes.length} bytes) does NOT byte-match this ` +
-        `build's verified dist/index.json (${builtIndexBytes.length} bytes) — the canonical host ` +
-        `is serving different index bytes than this build verified (stale index publication or CDN)`
-    );
-  }
-  console.log('[smoke] canonical index byte-matches the verified build output. PASSED.');
+  console.log('[smoke] footer digest equals a fresh verify of the live index. PASSED.');
 }
 
 main().catch((err: unknown) => {
-  console.error('[smoke] FAILED:', err);
+  console.error('[smoke] FAILED:', err instanceof Error ? err.message : err);
   process.exitCode = 1;
 });

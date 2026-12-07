@@ -26,6 +26,7 @@ let model:
       generatedAt?: string;
       verifierVersion?: string;
       indexAgeMs?: number;
+      indexSha256?: string;
     }
   | undefined;
 try {
@@ -59,7 +60,9 @@ const fmtDate = (iso?: string) => (iso ? new Date(iso).toISOString().slice(0, 10
     <footer class="site-footer">
       <div class="footer-inner">
         <p>
-          Generated from the <a href="/index.json">signed index</a>. Source:
+          Generated from the
+          <a href="https://registry.conduitdata.io/index.json">signed index</a>, which is served
+          only there. Source:
           <a href="https://github.com/ConduitIO/conduit-connector-registry"
             >ConduitIO/conduit-connector-registry</a
           >.
@@ -67,7 +70,8 @@ const fmtDate = (iso?: string) => (iso ? new Date(iso).toISOString().slice(0, 10
         <p>
           Index version <code>{model?.indexVersion ?? '—'}</code> · signed{' '}
           {fmtDate(model?.indexTimestamp) ?? '—'} · site built {fmtDate(model?.generatedAt) ?? '—'}
-          {' '}· verifier <code>{model?.verifierVersion ?? '—'}</code>. See the{' '}
+          {' '}· verifier <code>{model?.verifierVersion ?? '—'}</code> · index sha256{' '}
+          <code data-index-sha256>{model?.indexSha256 ?? '—'}</code>. See the{' '}
           <a href="/verify/">verification report</a> for what these verdicts mean.
         </p>
       </div>

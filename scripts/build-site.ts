@@ -24,9 +24,12 @@
  *   5. Write the generated render-model.json + public/search-manifest.json
  *      Astro's pages/build consume.
  *   6. Run `astro build`.
- *   7. Copy the verified RAW index bytes BYTE-FOR-BYTE into dist/ (never
- *      re-serialized — see the comment at COPY_INDEX below) and verify the
- *      copy.
+ *   7. Assert dist/ holds no index.json. The index has exactly one public
+ *      origin, https://registry.conduitdata.io/index.json, served by
+ *      conduit-connector-registry; this site never serves a second copy
+ *      (docs/design-documents/20261203-registry-web-ui-deployment.md in
+ *      ConduitIO/conduit, "Trust model"). The footer carries the sha256 of
+ *      the verified bytes instead, so anyone can compare.
  *
  * The a11y scan (scripts/axe-scan.ts), deploy, and post-deploy smoke check
  * (scripts/post-deploy-smoke.ts) are separate CI workflow steps, run in that
@@ -39,15 +42,8 @@
  *   REGISTRY_INDEX_URL          --index to pass the CLI (URL or local path);
  *                                unset = the CLI's default, the LIVE index
  *                                at registry.conduitdata.io/index.json.
- *                                In GitHub Actions the ONLY accepted value is
- *                                the canonical build-free host
- *                                https://index.conduitdata.io/index.json (the
- *                                deploy workflow sets it so re-signs reach the
- *                                site; see src/lib/verifyViaCli.ts's
- *                                CANONICAL_INDEX_URL). Any other value is
- *                                refused with ERR_BUILD_CONFIG — CI must
- *                                verify the live index, never a fixture or a
- *                                file path.
+ *                                REFUSED in GitHub Actions (ERR_BUILD_CONFIG):
+ *                                CI must verify the live index.
  *   REGISTRY_VERIFY_BIN         path to a prebuilt registry-verify binary;
  *                                unset = `go run ./cmd/registry-verify`
  *                                (requires Go — used for local dev).
@@ -67,7 +63,8 @@
  * not a build knob at all. A genuinely stale live index fails the build with
  * ERR_INDEX_STALE, and that is the alarm, not a config problem.
  */
-import { readFileSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -92,7 +89,8 @@ const DIST_DIR = path.join(webRoot, 'dist');
 // workspace; CI commits the ratcheted file back on main (see ci.yml's
 // ratchet-state job) so the rollback alarm stays armed across runs.
 const STATE_PATH = path.join(webRoot, 'verify', 'state.json');
-// The CLI writes the verified RAW bytes here; step 7 copies them into dist/.
+// The CLI writes the verified RAW bytes here. They stay out of dist/ (step 7);
+// their sha256 goes into the render model and the footer.
 const VERIFIED_INDEX_PATH = path.join(webRoot, 'verify', 'index.json');
 // The CLI writes the per-version artifact verdict report here (WS4 S3,
 // --artifacts); step 3 merges it into the render model.
@@ -181,6 +179,9 @@ async function main(): Promise<void> {
     verified: true,
     artifacts: artifactsReport,
   });
+  // The hash of the exact bytes the verifier accepted (its --out), printed
+  // in the footer and checked by the post-deploy smoke.
+  model = { ...model, indexSha256: createHash('sha256').update(raw).digest('hex') };
 
   // Step 4: Scarf stats, best-effort — a Scarf-fetch failure never throws
   // past fetchAllScarfStats (it degrades to `unavailable: true` per connector).
@@ -206,20 +207,21 @@ async function main(): Promise<void> {
     throw new Error(`astro build failed with exit code ${astroResult.status ?? 'unknown'}`);
   }
 
-  // Step 7: copy the verified index BYTE-FOR-BYTE into dist/ — this must
-  // NEVER be a re-serialization (JSON.parse + JSON.stringify would reformat
-  // whitespace and could reorder keys depending on the parser, silently
-  // invalidating the detached signature, which is computed over the exact
-  // JCS-canonicalized payload bytes). We copy the exact same bytes the CLI
-  // verified and wrote to --out, untouched.
-  mkdirSync(DIST_DIR, { recursive: true });
+  // Step 7: this site must not publish the index. One origin serves it
+  // (registry.conduitdata.io, from conduit-connector-registry), so a yank
+  // never waits on this build. Fail the build if anything (a stray file in
+  // public/, a page route) put an index.json into dist/.
   const distIndexPath = path.join(DIST_DIR, 'index.json');
-  writeFileSync(distIndexPath, raw);
-  const writtenBack = readFileSync(distIndexPath);
-  if (!writtenBack.equals(raw)) {
-    throw new Error('dist/index.json does not byte-match the verified index — refusing to proceed');
+  if (existsSync(distIndexPath)) {
+    throw new BuildError(
+      'ERR_BUILD_CONFIG',
+      `dist/index.json exists: this site must not serve a copy of the signed index ` +
+        `(the only index URL is https://registry.conduitdata.io/index.json). Remove its source.`
+    );
   }
-  console.log(`[registry-web] dist/index.json byte-verified against ${VERIFIED_INDEX_PATH}`);
+  console.log(
+    `[registry-web] verified index sha256 ${model.indexSha256 ?? '?'} (not copied into dist/)`
+  );
   console.log('[registry-web] build complete.');
 }
 

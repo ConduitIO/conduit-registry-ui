@@ -13,15 +13,16 @@ before reading anything on this site as a security claim.
 This repo's history starts life as `web/` inside `ConduitIO/conduit-connector-registry`
 (commits `36f6b28` and `9c92e6c`, both by the original author, preserved via
 `git filter-repo --path web/ --path-rename web/:` — a full history split, not a squashed
-import). Since WS4 S6 the split is complete and the `web/` copy is deleted: the registry repo
-owns only the signed index (`index/`, published build-free at
-`index.conduitdata.io/index.json` — no UI build in that path), and this repo owns the web UI,
-deployed at `registry.conduitdata.io`. The CLI's compiled-in default
-(`registry.DefaultIndexURL`, `https://registry.conduitdata.io/index.json`) never moves: this
-site's build byte-copies the verified index into `dist/`, so that URL serves the same signed
-bytes. See WS4's plan (`ws4-registry-ui-plan.md` §4, "Decouple the index from the site") for
-why: shipping the two together meant an a11y or lint failure in the UI could block a security
-yank from reaching users.
+import). That repo now owns only the signed index (`index/`, served at
+`registry.conduitdata.io/index.json`, which is `registry.DefaultIndexURL` compiled into every
+shipped `conduit` binary). This repo owns the web UI that reads it. See WS4's plan
+(`ws4-registry-ui-plan.md` §4, "Decouple the index from the site") for why: shipping the two
+together meant an a11y or lint failure in the UI could block a security yank from reaching
+users.
+
+This site never changes what `registry.conduitdata.io/index.json` serves and serves no copy of
+the index itself. It is deployed on its own hostname, `connectors.conduitdata.io` (see "Deploy"
+below and `docs/design-documents/20261203-registry-web-ui-deployment.md` in `ConduitIO/conduit`).
 
 ## Stack
 
@@ -88,28 +89,27 @@ One thing the site still does not do, and will not: it never downloads or checks
 **binaries** (only the small signature/provenance bundles), so an install-time check by your CLI
 remains the authoritative check of the bytes you actually get.
 
-## Deploy (WS4 S6)
+## Deploy
 
-`.github/workflows/deploy.yml` deploys this static site to GitHub Pages at
-`registry.conduitdata.io`, decoupled from the registry repo's index publication (amended AC
-4.10: a UI failure can delay a site refresh, never a signed index). Triggers, per amended AC
-4.11: push to `main`; `repository_dispatch(registry-index-updated)` from the registry repo's
-deploy.yml after every index publication; a daily cron (06:17 UTC) that rebuilds regardless;
-and manual `workflow_dispatch`. The deploy build runs the full gate (format, lint, typecheck,
-tests, build, a11y) and fails closed — no `dist/`, no deploy, previous site stays up.
+`.github/workflows/deploy.yml` deploys this site to GitHub Pages at
+`https://connectors.conduitdata.io`, every 6 hours and on manual dispatch. It holds no credential
+for the index repo and is not triggered by it: a yank reaches clients from
+`registry.conduitdata.io` at once, and this catalogue catches up on its next run.
 
-The deploy build fetches the index from the **canonical build-free host**
-(`index.conduitdata.io/index.json` via `REGISTRY_INDEX_URL`) — the one host whose freshness
-tracks re-signs — while CI keeps the CLI's compiled-in default URL. The post-deploy smoke
-(`scripts/post-deploy-smoke.ts`) byte-compares `dist/index.json` against both the deployed
-host (what the CLI fetches) and the canonical host, catching a stale CDN at either.
+- The build verifies the live index from the CLI's compiled-in URL (any `REGISTRY_INDEX_URL` is
+  refused in Actions) and runs every gate (format, lint, typecheck, tests, build, axe) before the
+  Pages artifact exists. Any failure, including a stale or rolled-back index, leaves the deployed
+  site as it was.
+- The build fails if `dist/index.json` exists. The footer prints the sha256 of the verified index
+  bytes and links to `https://registry.conduitdata.io/index.json`.
+- The `smoke` job does not rebuild. It checks the deployed site: `/` and `/verify/` serve, `/index.json`
+  is not served, the footer digest equals the one the build job verified and the one a fresh
+  `registry-verify` run computes from the live index, and no page loads from another origin.
+- Rollback: `gh workflow run deploy.yml --repo ConduitIO/conduit-registry-ui -f ref=<commit>`.
+  The rollback floor (`verify/state.json`) always comes from `main`. Pages artifacts are kept 14
+  days, so re-running an earlier run's `deploy` job also works.
 
-Pre-merge, `registry.conduitdata.io` still points at the registry repo's Pages project; the
-domain moves to this repo's Pages project when this deploy workflow first runs (remove the
-custom domain from the registry repo's Pages settings, add it here — see the S6 PR body for
-the exact steps).
-
-## What's not here yet
+## Out of scope for v0.20
 
 - **Config-schema summaries on connector pages** (amended AC 4.3): the frozen index schema
   carries no config schema, so per-connector pages show versions, install command, and the
@@ -125,13 +125,11 @@ the exact steps).
 ## Build pipeline (`npm run build`, `scripts/build-site.ts`)
 
 1. **Fetch + verify the live signed index with the Go verifier CLI** (`cmd/registry-verify`,
-   `--require-root`; by default the CLI's compiled-in default, `registry.DefaultIndexURL` —
-   `registry.conduitdata.io/index.json`. The deploy workflow points it at the canonical
-   build-free host, `index.conduitdata.io/index.json` — the one host whose freshness tracks
-   re-signs, WS4 S6). The CLI imports the conduit CLI's own verifier and compiled-in trust
-   anchors: root-signature check, freshness-only acceptance refused outright, rollback against
-   the committed high-water state (`verify/state.json`), and the CLI's own 7-day staleness
-   window. Any failure — `ERR_INDEX_UNREACHABLE`, `ERR_INDEX_INTEGRITY`,
+   `--require-root`; the CLI's compiled-in default is `registry.DefaultIndexURL` —
+   `registry.conduitdata.io/index.json`). The CLI imports the conduit CLI's own verifier and
+   compiled-in trust anchors: root-signature check, freshness-only acceptance refused outright,
+   rollback against the committed high-water state (`verify/state.json`), and the CLI's own
+   7-day staleness window. Any failure — `ERR_INDEX_UNREACHABLE`, `ERR_INDEX_INTEGRITY`,
    `ERR_INDEX_ROLLBACK`, `ERR_INDEX_STALE`, ... — exits non-zero here.
 2. The CLI's exit 0 **is** the verification verdict; the verified RAW bytes it wrote to
    `verify/index.json` flow onward untouched (never re-parsed into a trust decision).
@@ -149,8 +147,8 @@ the exact steps).
 5. Fetch Scarf download stats, best-effort (never fails the build; no real data source is
    provisioned today, so this degrades to "unavailable" and the stats section is not rendered).
 6. `astro build`.
-7. Copy the verified index bytes byte-for-byte into `dist/` and verify the copy — never a
-   re-serialization, since the detached signature is computed over exact bytes.
+7. Record the sha256 of the verified bytes in the render model (the footer prints it) and fail
+   if `dist/index.json` exists: this site never serves a copy of the index.
 
 A failure at steps 1-5 exits non-zero **before** `astro build` ever runs — and `dist/` is
 removed at pipeline start, so a failed build provably leaves no `dist/` at all. The deployed
@@ -158,19 +156,19 @@ site is untouched until a fully successful build's artifact is deployed.
 
 ### Build inputs (environment)
 
-| Variable                          | Meaning                                                                                                                                                                                                                                                                                                  |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `REGISTRY_INDEX_URL`              | `--index` to pass the CLI (URL or local path). Unset = the CLI's default, the **live** index. In GitHub Actions the **only accepted value** is the canonical build-free host `https://index.conduitdata.io/index.json` (the deploy workflow sets it); anything else is **refused** (`ERR_BUILD_CONFIG`). |
-| `REGISTRY_VERIFY_BIN`             | Path to a prebuilt `registry-verify` binary (CI builds one). Unset = `go run ./cmd/registry-verify` (requires Go — local dev).                                                                                                                                                                           |
-| `REGISTRY_VERIFY_ANCHORS_FILE`    | `--anchors-file` to pass the CLI — the test/offline anchors facility. **Refused in GitHub Actions** (`ERR_BUILD_CONFIG`).                                                                                                                                                                                |
-| `REGISTRY_VERIFY_TRUST_ROOT_FILE` | `--trust-root-file` to pass the CLI — the test/offline Sigstore trust root the `--artifacts` pass verifies bundles against. **Refused in GitHub Actions** (`ERR_BUILD_CONFIG`).                                                                                                                          |
+| Variable                          | Meaning                                                                                                                                                                         |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `REGISTRY_INDEX_URL`              | `--index` to pass the CLI (URL or local path). Unset = the CLI's default, the **live** index. **Refused in GitHub Actions** (`ERR_BUILD_CONFIG`).                               |
+| `REGISTRY_VERIFY_BIN`             | Path to a prebuilt `registry-verify` binary (CI builds one). Unset = `go run ./cmd/registry-verify` (requires Go — local dev).                                                  |
+| `REGISTRY_VERIFY_ANCHORS_FILE`    | `--anchors-file` to pass the CLI — the test/offline anchors facility. **Refused in GitHub Actions** (`ERR_BUILD_CONFIG`).                                                       |
+| `REGISTRY_VERIFY_TRUST_ROOT_FILE` | `--trust-root-file` to pass the CLI — the test/offline Sigstore trust root the `--artifacts` pass verifies bundles against. **Refused in GitHub Actions** (`ERR_BUILD_CONFIG`). |
 
-`REGISTRY_VERIFY_ANCHORS_FILE`, `REGISTRY_VERIFY_TRUST_ROOT_FILE`, and any
-`REGISTRY_INDEX_URL` other than the canonical build-free host are the functional equivalent of
-the deleted staleness override — they bypass the trust chain — so CI hard-fails on them instead
-of trusting a comment: a GitHub Actions build always verifies the **live** index against the
-**compiled-in** production anchors and trust root. All remain fully available for local and
-offline builds.
+`REGISTRY_INDEX_URL`, `REGISTRY_VERIFY_ANCHORS_FILE`, and `REGISTRY_VERIFY_TRUST_ROOT_FILE` are the
+functional equivalent of
+the deleted staleness override — they bypass the trust chain — so CI hard-fails on any of them
+instead of trusting a comment: a GitHub Actions build always verifies the **live** index against
+the **compiled-in** production anchors and trust root. All three remain fully available for
+local and offline builds.
 
 The pre-S2 knobs `REGISTRY_INDEX_PATH` and `REGISTRY_MAX_STALENESS_MS` are **gone**: the build
 no longer reads a fixture from disk by default, and the staleness window is the CLI's own 7 days
@@ -191,16 +189,16 @@ self-terminating (the rebuild it triggers finds the state unchanged and pushes n
 
 ## Scripts
 
-| Command                                 | Purpose                                                                                                                                                                            |
-| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `npm run dev`                           | Astro dev server                                                                                                                                                                   |
-| `npm run build`                         | The full pipeline above                                                                                                                                                            |
-| `npm run typecheck`                     | `astro check` (TypeScript, strict)                                                                                                                                                 |
-| `npm run lint` / `npm run format:check` | ESLint (jsx-a11y on) / Prettier                                                                                                                                                    |
-| `npm test`                              | Vitest unit + component + build-pipeline-integration tests                                                                                                                         |
-| `npm run axe`                           | Automated a11y scan (axe-core via real headless Chromium) against the built `dist/`                                                                                                |
-| `npm run smoke:deployed`                | Post-deploy check (run by the S6 deploy workflow): checks the list page, byte-compares the deployed `/index.json` and the canonical host's `/index.json` against `dist/index.json` |
-| `npm run check:tokens`                  | Diffs `tokens.css` against `conduit-ui`'s copy                                                                                                                                     |
+| Command                                 | Purpose                                                                                                                                         |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `npm run dev`                           | Astro dev server                                                                                                                                |
+| `npm run build`                         | The full pipeline above                                                                                                                         |
+| `npm run typecheck`                     | `astro check` (TypeScript, strict)                                                                                                              |
+| `npm run lint` / `npm run format:check` | ESLint (jsx-a11y on) / Prettier                                                                                                                 |
+| `npm test`                              | Vitest unit + component + build-pipeline-integration tests                                                                                      |
+| `npm run axe`                           | Automated a11y scan (axe-core via real headless Chromium) against the built `dist/`                                                             |
+| `npm run smoke:deployed`                | Post-deploy check of the deployed site (run by `deploy.yml`): pages serve, no `/index.json`, footer digest matches the build and the live index |
+| `npm run check:tokens`                  | Diffs `tokens.css` against `conduit-ui`'s copy                                                                                                  |
 
 ## Known, flagged gaps (not silently deferred)
 
