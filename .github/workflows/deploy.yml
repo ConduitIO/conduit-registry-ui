@@ -41,10 +41,11 @@ on:
     types: [registry-index-updated]
   workflow_dispatch: {}
 
+# Least privilege: read-only by default; only `deploy` can write to Pages
+# (pages: write + id-token: write for the OIDC deployment token) and only
+# `ratchet-state` can push (contents: write, declared on that job).
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages-deploy
@@ -64,6 +65,8 @@ jobs:
       REGISTRY_VERIFY_BIN: .generated/registry-verify
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -114,6 +117,9 @@ jobs:
   deploy:
     needs: build-and-test
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -134,6 +140,8 @@ jobs:
       REGISTRY_VERIFY_BIN: .generated/registry-verify
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
