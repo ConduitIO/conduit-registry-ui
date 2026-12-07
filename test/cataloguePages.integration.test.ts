@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -10,6 +10,13 @@ import {
   loadEmptyProcessorsPayload,
   loadSampleIndex,
 } from './fixtures/loadFixture';
+
+// These tests spawn real processes (`npx astro build`), which take far longer than
+// Vitest's 5 s default on a shared CI runner: the first Deploy run after #8
+// failed on exactly that (actions run 47733710875). The bound matches the
+// spawnSync timeout below (300 s) plus margin, so a hung child still fails
+// the test instead of hanging the job.
+vi.setConfig({ testTimeout: 330_000, hookTimeout: 330_000 });
 
 /**
  * Catalogue-page integration tests (WS4 S4) — the repo's snapshot tooling is
